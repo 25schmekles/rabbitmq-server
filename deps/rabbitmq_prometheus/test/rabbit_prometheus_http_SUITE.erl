@@ -75,6 +75,8 @@ groups() ->
                                      queue_exchange_metrics_per_object_test,
                                      queue_metrics_per_object_test,
                                      queue_consumer_count_and_queue_metrics_mutually_exclusive_test,
+                                     aggregated_metrics_are_sums_of_per_object_metrics_test,
+                                     aggregated_metrics_of_large_tables_test,
                                      vhost_status_metric,
                                      exchange_bindings_metric,
                                      exchange_names_metric,
@@ -88,7 +90,9 @@ groups() ->
                                      queue_filter_raft_metrics_match_limit_test,
                                      queue_filter_combined_with_vhost_test,
                                      queue_filter_multiple_patterns_rejected_test,
-                                     queue_filter_empty_is_ignored_test
+                                     queue_filter_empty_is_ignored_test,
+                                     queue_filter_heap_limit_rejected_test,
+                                     queue_filter_compile_time_test
         ]},
        {special_chars, [], [core_metrics_special_chars, exchange_metrics_special_chars]},
        {authentication, [], [basic_auth]}
@@ -812,6 +816,56 @@ queue_consumer_count_and_queue_metrics_mutually_exclusive_test(Config) ->
 
     ok.
 
+aggregated_metrics_are_sums_of_per_object_metrics_test(Config) ->
+    Metrics = [{"queue_coarse_metrics", "queue_messages"},
+               {"queue_coarse_metrics", "queue_messages_ready"},
+               {"queue_delivery_metrics", "queue_messages_delivered_ack_total"},
+               {"queue_exchange_metrics", "queue_exchange_messages_published_total"},
+               {"exchange_metrics", "exchange_messages_published_total"},
+               {"channel_exchange_metrics", "channel_messages_published_total"},
+               {"channel_queue_exchange_metrics", "queue_messages_published_total"},
+               {"channel_queue_metrics", "channel_messages_delivered_ack_total"}],
+    Query = lists:join("&", ["family=" ++ F || F <- lists:usort([F || {F, _} <- Metrics])]),
+    {_, AggregatedBody} = http_get_with_pal(Config, "/metrics", [], 200),
+    {_, PerObjectBody} = http_get_with_pal(Config, "/metrics/detailed?" ++ lists:append(Query),
+                                           [], 200),
+    Aggregated = parse_response(AggregatedBody),
+    PerObject = parse_response(PerObjectBody),
+    [begin
+         #{undefined := [Total]} = map_get(list_to_atom("rabbitmq_" ++ Name), Aggregated),
+         Values = lists:append(maps:values(map_get(list_to_atom("rabbitmq_detailed_" ++ Name),
+                                                   PerObject))),
+         ?assert(Total > 0),
+         ?assertEqual({Name, lists:sum(Values)}, {Name, Total})
+     end || {_, Name} <- Metrics],
+    ok.
+
+aggregated_metrics_of_large_tables_test(Config) ->
+    Ready = fun() ->
+                    {_, Body} = http_get_with_pal(Config, "/metrics", [], 200),
+                    #{undefined := [V]} = map_get(rabbitmq_queue_messages_ready,
+                                                  parse_response(Body)),
+                    V
+            end,
+    VHost = <<"large-tables">>,
+    %% Well above the number of rows that are summed at once.
+    Rows = [{rabbit_misc:r(VHost, queue, integer_to_binary(N)), 1, 0, 1, 0}
+            || N <- lists:seq(1, 2_500)],
+    %% The core metrics GC deletes the rows of queues that do not exist.
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, suspend, [rabbit_core_metrics_gc]),
+    try
+        Before = Ready(),
+        true = rabbit_ct_broker_helpers:rpc(Config, 0, ets, insert,
+                                            [queue_coarse_metrics, Rows]),
+        ?assertEqual(Before + length(Rows), Ready())
+    after
+        rabbit_ct_broker_helpers:rpc(
+          Config, 0, ets, select_delete,
+          [queue_coarse_metrics,
+           [{{#resource{virtual_host = VHost, _ = '_'}, '_', '_', '_', '_'}, [], [true]}]]),
+        ok = rabbit_ct_broker_helpers:rpc(Config, 0, sys, resume, [rabbit_core_metrics_gc])
+    end.
+
 detailed_metrics_no_families_enabled_by_default(Config) ->
     {_, Body} = http_get_with_pal(Config, "/metrics/detailed", [], 200),
     ?assertEqual(#{}, parse_response(Body)),
@@ -1078,6 +1132,25 @@ queue_filter_empty_is_ignored_test(Config) ->
     ParsedNoFilter = map_get(rabbitmq_detailed_queue_messages, parse_response(BodyNoFilter)),
     ParsedEmpty = map_get(rabbitmq_detailed_queue_messages, parse_response(BodyEmpty)),
     ?assertEqual(ParsedNoFilter, ParsedEmpty),
+    ok.
+
+queue_filter_heap_limit_rejected_test(Config) ->
+    {_, Body} = http_get_with_pal(Config,
+                                  "/metrics/detailed?family=queue_coarse_metrics&queue="
+                                  ++ uri_string:quote("(*LIMIT_HEAP=1)a"),
+                                  [], 400),
+    ?assertNotEqual(nomatch, string:find(Body, "LIMIT_HEAP")),
+    ok.
+
+queue_filter_compile_time_test(Config) ->
+    Pattern = ["(*UCP)(?i)[", lists:duplicate(900, "\\d"), "]*",
+               lists:duplicate(10, "(?:|z*)"),
+               "(?:", lists:duplicate(20, "a*b*"), "){100}z"],
+    ?assert(iolist_size(Pattern) =< 2000),
+    Path = "/metrics/detailed?family=queue_coarse_metrics&queue="
+           ++ uri_string:quote(lists:flatten(Pattern)),
+    {Time, _} = timer:tc(fun() -> http_get(Config, Path, [], 200) end, millisecond),
+    ?assert(Time < 5000),
     ok.
 
 basic_auth(Config) ->

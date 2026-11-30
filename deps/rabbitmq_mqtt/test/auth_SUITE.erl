@@ -64,6 +64,7 @@ sub_groups() ->
       [anonymous_auth_failure,
        user_credentials_auth,
        ssl_user_auth_success,
+       ssl_user_colon_in_cert_name,
        ssl_user_vhost_not_allowed,
        ssl_user_vhost_parameter_mapping_success,
        ssl_user_vhost_parameter_mapping_not_allowed,
@@ -107,6 +108,7 @@ sub_groups() ->
        session_resume_revokes_qos0_subscription_on_topic_permission_change,
        session_resume_by_different_user_does_not_inherit_subscription,
        session_resume_rejects_connect_when_any_subscription_loses_topic_access,
+       clear_permissions_disconnects_subscriber,
        will_queue_create_permission_queue_read,
        will_queue_create_permission_exchange_write,
        will_queue_publish_permission_exchange_write,
@@ -287,6 +289,15 @@ init_per_testcase(T = ssl_user_vhost_parameter_mapping_not_allowed, Config) ->
     VhostForCertUser = ?config(temp_vhost_for_ssl_user, Config2),
     ok = rabbit_ct_broker_helpers:clear_permissions(Config2, User, VhostForCertUser),
     testcase_started(Config2, T);
+init_per_testcase(T = ssl_user_colon_in_cert_name, Config) ->
+    User = <<"/:cert-user">>,
+    ok = rabbit_ct_broker_helpers:add_user(Config, 0, User, ""),
+    ok = set_full_permissions(Config, User, <<"/">>),
+    %% The name of the generated client certificate has no colon.
+    rabbit_ct_broker_helpers:setup_meck(Config),
+    ok = rpc(Config, 0, meck, new, [rabbit_ssl, [no_link, passthrough]]),
+    ok = rpc(Config, 0, meck, expect, [rabbit_ssl, peer_cert_auth_name, 1, User]),
+    testcase_started(rabbit_ct_helpers:set_config(Config, {temp_ssl_user, User}), T);
 init_per_testcase(T = user_credentials_auth, Config) ->
     User = <<"new-user">>,
     Pass = <<"new-user-pass">>,
@@ -428,6 +439,11 @@ end_per_testcase(TestCase, Config) when TestCase == ssl_user_vhost_parameter_map
     ok = rabbit_ct_broker_helpers:clear_global_parameter(Config, mqtt_default_vhosts),
     close_all_connections(Config),
     rabbit_ct_helpers:testcase_finished(Config, TestCase);
+end_per_testcase(T = ssl_user_colon_in_cert_name, Config) ->
+    ok = rpc(Config, 0, meck, unload, [rabbit_ssl]),
+    delete_cert_user(Config),
+    close_all_connections(Config),
+    rabbit_ct_helpers:testcase_finished(Config, T);
 end_per_testcase(user_credentials_auth, Config) ->
     User = ?config(new_user, Config),
     {ok,_} = rabbit_ct_broker_helpers:rabbitmqctl(Config, 0, ["delete_user", User]),
@@ -551,6 +567,9 @@ anonymous_auth_failure(Config) ->
     expect_authentication_failure(fun connect_anonymous/1, Config).
 
 ssl_user_auth_success(Config) ->
+    expect_successful_connection(fun connect_ssl/1, Config).
+
+ssl_user_colon_in_cert_name(Config) ->
     expect_successful_connection(fun connect_ssl/1, Config).
 
 ssl_user_auth_failure(Config) ->
@@ -1275,6 +1294,21 @@ publish_permission_will_message(Config) ->
                fun () -> stop end}
              ]),
     ok = emqtt:disconnect(Sub).
+
+clear_permissions_disconnects_subscriber(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    Topic = <<"orders/new">>,
+    C = open_mqtt_connection(Config),
+    {ok, _, [1]} = emqtt:subscribe(C, <<"orders/#">>, qos1),
+    {ok, _} = emqtt:publish(C, Topic, <<"m1">>, qos1),
+    ok = expect_publishes(C, Topic, [<<"m1">>]),
+
+    process_flag(trap_exit, true),
+    ok = rabbit_ct_broker_helpers:clear_permissions(
+           Config, ?config(mqtt_user, Config), ?config(mqtt_vhost, Config)),
+    receive {'EXIT', C, _} -> ok
+    after 30_000 -> ct:fail(missing_exit)
+    end.
 
 topic_read_permission(Config) ->
     set_permissions(".*", ".*", ".*", Config),
