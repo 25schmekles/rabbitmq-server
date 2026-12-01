@@ -85,6 +85,7 @@ some_tests() ->
         users_protected_bulk_delete_test,
         exchanges_test,
         queues_test,
+        wrong_field_types_test,
         bindings_test,
         policy_test,
         policy_limits_test,
@@ -150,6 +151,7 @@ all_tests() -> [
     ets_tables_memory_test,
     vhosts_test,
     vhosts_description_test,
+    vhosts_too_many_tags_rejected_test,
     vhosts_trace_test,
     vhosts_default_queue_type_empty_string_rejected_test,
     vhosts_default_queue_type_unknown_rejected_test,
@@ -651,6 +653,13 @@ vhosts_description_test(Config) ->
     %% Delete it
     http_delete(Config, "/vhosts/myvhost", {group, '2xx'}),
 
+    passed.
+
+vhosts_too_many_tags_rejected_test(Config) ->
+    Tags = [list_to_binary("vhost-tag-" ++ integer_to_list(N)) || N <- lists:seq(1, 33)],
+    http_put(Config, "/vhosts/too-many-tags-vhost",
+             [{tags, Tags}], ?BAD_REQUEST),
+    http_get(Config, "/vhosts/too-many-tags-vhost", ?NOT_FOUND),
     passed.
 
 vhosts_trace_test(Config) ->
@@ -1598,6 +1607,19 @@ exchanges_test(Config) ->
     http_delete(Config, "/vhosts/myvhost", {group, '2xx'}),
     http_get(Config, "/exchanges/badvhost", ?NOT_FOUND),
     passed.
+
+wrong_field_types_test(Config) ->
+    http_post(Config, "/exchanges/%2F/amq.default/publish",
+              [{properties, <<"x">>}, {routing_key, <<"q1">>},
+               {payload, <<"x">>}, {payload_encoding, <<"string">>}],
+              ?BAD_REQUEST),
+    http_put(Config, "/queues/%2F/wrong-types-q",
+             [{durable, true}, {arguments, <<"x">>}], ?BAD_REQUEST),
+    http_post(Config, "/bindings/%2F/e/amq.topic/q/wrong-types-q",
+              [{routing_key, <<"k">>}, {arguments, <<"x">>}], ?BAD_REQUEST),
+    http_put(Config, "/users/wrong-types-user",
+             [{password, <<"p">>}, {tags, 123}], ?BAD_REQUEST),
+    ok.
 
 queues_test(Config) ->
     Good = [{durable, true}],
